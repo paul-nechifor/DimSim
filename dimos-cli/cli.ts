@@ -34,14 +34,80 @@ const EVALS_DIR = PROJECT_DIR ? resolve(PROJECT_DIR, "evals") : `${getDimsimHome
 const DIMOS_VENV = PROJECT_DIR ? resolve(PROJECT_DIR, "../dimos/.venv/bin/python") : null;
 const AGENT_PY = CLI_DIR ? resolve(CLI_DIR, "agent.py") : null;
 
+/**
+ * Build dist/ from the repo's own sources using Deno's npm compat.
+ * Everything needed is already in-tree: src/ (engine), public/ (scenes,
+ * agent-model, logo). Vite bundles src/ and copies public/ verbatim, so
+ * no assets need to be downloaded from GitHub releases, and npm/Node are
+ * not required — Deno runs Vite directly.
+ *
+ * --no-lock keeps the repo's deno.lock (which tracks only JSR deps for
+ * the CLI) from being polluted with the frontend's npm dep graph.
+ */
+async function tryBuildFromSource(
+  projectDir: string,
+  distDir: string,
+): Promise<boolean> {
+  let viteSpec = "npm:vite@^5";
+  try {
+    const pkg = JSON.parse(await Deno.readTextFile(`${projectDir}/package.json`));
+    const v = pkg.devDependencies?.vite ?? pkg.dependencies?.vite;
+    if (!v) return false;
+    viteSpec = `npm:vite@${v}`;
+  } catch {
+    return false;
+  }
+
+  // node_modules/ — install from package.json if missing. Vite resolves
+  // bare imports (three, rapier, etc.) via node_modules at build time.
+  try {
+    await Deno.stat(`${projectDir}/node_modules`);
+  } catch {
+    console.log(`[dimsim] node_modules/ not found — running 'deno install' (one-time)...`);
+    const install = new Deno.Command(Deno.execPath(), {
+      args: ["install", "--no-lock"], cwd: projectDir,
+      stdout: "inherit", stderr: "inherit",
+    }).spawn();
+    const s = await install.status;
+    if (!s.success) {
+      console.error(`[dimsim] deno install failed (exit ${s.code}).`);
+      return false;
+    }
+  }
+
+  console.log(`[dimsim] Building frontend with Vite...`);
+  const build = new Deno.Command(Deno.execPath(), {
+    args: ["run", "-A", "--no-lock", viteSpec, "build"],
+    cwd: projectDir,
+    stdout: "inherit", stderr: "inherit",
+  }).spawn();
+  const bs = await build.status;
+  if (!bs.success) {
+    console.error(`[dimsim] vite build failed (exit ${bs.code}).`);
+    return false;
+  }
+
+  try {
+    await Deno.stat(`${distDir}/index.html`);
+    return true;
+  } catch {
+    console.error(`[dimsim] Build completed but ${distDir}/index.html is missing.`);
+    return false;
+  }
+}
+
 /** Resolve distDir: use local dist/ if it exists (dev), else ~/.dimsim/dist/ (installed). */
 async function resolveDistDir(): Promise<string> {
   // Check local dist/ (only in dev mode, running from source)
-  if (LOCAL_DIST_DIR) {
+  if (LOCAL_DIST_DIR && PROJECT_DIR) {
     try {
       await Deno.stat(`${LOCAL_DIST_DIR}/index.html`);
       return LOCAL_DIST_DIR;
-    } catch { /* not found */ }
+    } catch { /* not found — try to build from repo sources */ }
+
+    if (await tryBuildFromSource(PROJECT_DIR, LOCAL_DIST_DIR)) {
+      return LOCAL_DIST_DIR;
+    }
   }
 
   const installed = getDistDir();
@@ -52,10 +118,8 @@ async function resolveDistDir(): Promise<string> {
 
   console.error(`[dimsim] No dist/ found.`);
   console.error(`[dimsim] Run 'dimsim setup' to download core assets.`);
-  if (!IS_REMOTE) {
-    console.error(`[dimsim] Or build locally with 'npm run build'.`);
-  }
   Deno.exit(1);
+  throw new Error("unreachable"); // for TS flow analysis — Deno.exit is never
 }
 
 function printUsage() {
